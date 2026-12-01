@@ -1,6 +1,6 @@
 {
   "name": "registry-auth",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Authenticate npm with Azure Artifacts from the command line.",
   "keywords": [
     "npm",

@@ -1,10 +1,9 @@
 import { getAccessToken, type AuthOptions } from "./auth.ts";
-import type { NpmConfig } from "./utility.ts";
 
 const adoRegistryDomain = "pkgs.dev.azure.com";
 const legacyAdoRegistryDomain = "pkgs.visualstudio.com";
 
-function getAdoEndpoints(registryUrl: string) {
+export function parseAdoRegistry(registryUrl: string) {
   const url = new URL(registryUrl);
   if (url.protocol !== "https:") {
     throw new Error("Azure DevOps registry must use HTTPS");
@@ -14,16 +13,12 @@ function getAdoEndpoints(registryUrl: string) {
   const pathPrefix = pathSegments.slice(0, -4);
   const [packaging, feed, npm, registry] = pathSegments.slice(-4);
   let apiOrigin: string;
-  let patUrl: URL;
 
   if (url.host === adoRegistryDomain) {
     if (pathPrefix.length !== 1 && pathPrefix.length !== 2) {
       throw new Error("Invalid Azure DevOps organization/project path");
     }
     apiOrigin = "https://feeds.dev.azure.com";
-    patUrl = new URL(
-      `https://vssps.dev.azure.com/${pathPrefix[0]}/_apis/tokens/pats`,
-    );
   } else if (url.host.endsWith(`.${legacyAdoRegistryDomain}`)) {
     if (pathPrefix.length > 1) {
       throw new Error("Invalid legacy Azure DevOps project path");
@@ -33,9 +28,6 @@ function getAdoEndpoints(registryUrl: string) {
       -`.${legacyAdoRegistryDomain}`.length,
     );
     apiOrigin = `https://${organization}.feeds.visualstudio.com`;
-    patUrl = new URL(
-      `https://${organization}.vssps.visualstudio.com/_apis/tokens/pats`,
-    );
   } else {
     throw new Error("Not supported registry type!");
   }
@@ -54,22 +46,22 @@ function getAdoEndpoints(registryUrl: string) {
     "/",
   );
   feedUrl.searchParams.set("api-version", "7.1");
-  patUrl.searchParams.set("api-version", "7.1-preview.1");
-  return { feedUrl, patUrl };
+  if (!url.pathname.endsWith("/")) url.pathname += "/";
+  return { registryUrl: url.href, feedUrl };
 }
 
-export async function verifyPat(
+export async function verifyAccessToken(
   registryUrl: string,
-  patConfig: NpmConfig,
+  accessToken: string,
 ): Promise<boolean> {
-  const { feedUrl } = getAdoEndpoints(registryUrl);
-  const pat = Buffer.from(patConfig.value, "base64").toString("utf8").trim();
-  if (!pat) return false;
+  const { feedUrl } = parseAdoRegistry(registryUrl);
+  if (!accessToken.trim()) return false;
 
   const response = await fetch(feedUrl, {
     headers: {
-      Authorization: `Basic ${Buffer.from(`me:${pat}`).toString("base64")}`,
+      Authorization: `Bearer ${accessToken}`,
       Accept: "application/json",
+      "X-TFS-FedAuthRedirect": "Suppress",
     },
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
@@ -78,17 +70,19 @@ export async function verifyPat(
 
   if (response.status === 401) return false;
   if (response.status !== 200) {
-    throw new Error(`PAT verification failed: HTTP ${response.status}`);
+    throw new Error(
+      `Access token verification failed: HTTP ${response.status}`,
+    );
   }
   return true;
 }
 
-export async function createPat(
+export async function getRegistryAccessToken(
   registryUrl: string,
   options: AuthOptions = {},
 ): Promise<string> {
-  const { patUrl } = getAdoEndpoints(registryUrl);
-  const probe = await fetch(registryUrl, {
+  const { registryUrl: validatedUrl } = parseAdoRegistry(registryUrl);
+  const probe = await fetch(validatedUrl, {
     headers: { "X-TFS-FedAuthRedirect": "Suppress" },
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
@@ -110,38 +104,5 @@ export async function createPat(
     );
   }
 
-  const accessToken = await getAccessToken(tenantId, options);
-  const response = await fetch(patUrl, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-    },
-    body: JSON.stringify({
-      displayName: "registry-auth",
-      scope: "vso.packaging_write",
-      validTo: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
-      allOrgs: false,
-    }),
-    redirect: "error",
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error(`PAT creation failed: HTTP ${response.status}`);
-  }
-  const result = (await response.json()) as {
-    patToken?: { token?: string };
-    patTokenError?: string;
-  } | null;
-  const token = result?.patToken?.token;
-  if (
-    (result?.patTokenError && result.patTokenError !== "none") ||
-    typeof token !== "string" ||
-    !token
-  ) {
-    throw new Error("Azure DevOps did not return a PAT");
-  }
-  return Buffer.from(token).toString("base64");
+  return getAccessToken(tenantId, options);
 }

@@ -37,6 +37,11 @@ function nextTenant() {
   return `11111111-2222-4333-8444-${String(++sequence).padStart(12, "0")}`;
 }
 
+async function runCli(...args) {
+  process.argv = [process.execPath, "registry-auth", ...args];
+  await import(new URL(`../dist/main.js?cli=${++sequence}`, import.meta.url));
+}
+
 class InteractionRequiredAuthError extends Error {}
 
 mock.module("@azure/msal-node", {
@@ -106,7 +111,8 @@ mock.module("open", {
 });
 
 const { getAccessToken } = await import("../dist/auth.js");
-const { createPat, verifyPat } = await import("../dist/ado.js");
+const { getRegistryAccessToken, verifyAccessToken } =
+  await import("../dist/ado.js");
 
 beforeEach(() => {
   state = {
@@ -270,10 +276,10 @@ test("Linux does not persist tokens when encrypted storage is unavailable", asyn
   );
 });
 
-test("PAT creation discovers the tenant, preserves endpoint style and returns Base64", async () => {
-  for (const [host, tokenOrigin] of [
-    ["pkgs.dev.azure.com/example", "vssps.dev.azure.com/example"],
-    ["example.pkgs.visualstudio.com", "example.vssps.visualstudio.com"],
+test("registry access tokens discover the tenant without creating a PAT", async () => {
+  for (const host of [
+    "pkgs.dev.azure.com/example",
+    "example.pkgs.visualstudio.com",
   ]) {
     const tenant = nextTenant();
     state.accounts = [{ tenantId: tenant }];
@@ -282,113 +288,94 @@ test("PAT creation discovers the tenant, preserves endpoint style and returns Ba
     globalThis.fetch = async (url, options) => {
       requests++;
       assert.equal(options.redirect, "error");
-      if (requests === 1) {
-        assert.equal(String(url), registry);
-        assert.equal(options.headers.Authorization, undefined);
-        return new Response(null, {
-          status: 401,
-          headers: { "X-VSS-ResourceTenant": tenant },
-        });
-      }
-      assert.equal(
-        String(url),
-        `https://${tokenOrigin}/_apis/tokens/pats?api-version=7.1-preview.1`,
-      );
-      assert.equal(options.method, "POST");
-      assert.equal(options.headers.Authorization, "Bearer fake-entra-token");
-      const body = JSON.parse(options.body);
-      assert.equal(body.scope, "vso.packaging_write");
-      assert.equal(body.allOrgs, false);
-      assert.ok(
-        Math.abs(Date.parse(body.validTo) - Date.now() - 7 * 86_400_000) < 5000,
-      );
-      return Response.json({
-        patToken: { token: "fake-new-pat" },
-        patTokenError: "none",
+      assert.equal(String(url), registry);
+      assert.equal(options.headers.Authorization, undefined);
+      assert.notEqual(options.method, "POST");
+      return new Response(null, {
+        status: 401,
+        headers: { "X-VSS-ResourceTenant": tenant },
       });
     };
     assert.equal(
-      await createPat(registry, { nonInteractive: true }),
-      Buffer.from("fake-new-pat").toString("base64"),
+      await getRegistryAccessToken(registry, { nonInteractive: true }),
+      "fake-entra-token",
     );
-    assert.equal(requests, 2);
+    assert.equal(requests, 1);
+    assert.equal(
+      state.appConfigs.at(-1).auth.authority,
+      `https://login.microsoftonline.com/${tenant}`,
+    );
   }
   assert.ok(
-    !state.messages.some(
-      (message) =>
-        message.includes("fake-entra-token") ||
-        message.includes("fake-new-pat"),
-    ),
+    !state.messages.some((message) => message.includes("fake-entra-token")),
   );
 });
 
-test("discovery and creation failures do not produce replacement credentials", async () => {
+test("discovery and sign-in failures do not produce replacement credentials", async () => {
   const registry =
     "https://pkgs.dev.azure.com/example/_packaging/feed/npm/registry/";
   globalThis.fetch = async () => new Response(null, { status: 500 });
   await assert.rejects(
-    createPat(registry),
+    getRegistryAccessToken(registry),
     /tenant discovery failed: HTTP 500/,
   );
   globalThis.fetch = async () => new Response(null, { status: 401 });
   await assert.rejects(
-    createPat(registry),
+    getRegistryAccessToken(registry),
     /did not identify a Microsoft Entra tenant/,
   );
   assert.equal(state.appConfigs.length, 0);
   const tenant = nextTenant();
   state.accounts = [{ tenantId: tenant }];
-  for (const result of [
-    new Response(null, { status: 403 }),
-    Response.json({ patTokenError: "accessDenied" }),
-  ]) {
-    globalThis.fetch = async (_url, options) =>
-      options.method === "POST"
-        ? result
-        : new Response(null, {
-            status: 401,
-            headers: { "X-VSS-ResourceTenant": tenant },
-          });
-    await assert.rejects(
-      createPat(registry),
-      /PAT creation failed: HTTP 403|did not return a PAT/,
-    );
-  }
+  state.silentError = new Error("sign-in failed");
+  globalThis.fetch = async () =>
+    new Response(null, {
+      status: 401,
+      headers: { "X-VSS-ResourceTenant": tenant },
+    });
+  await assert.rejects(getRegistryAccessToken(registry), /sign-in failed/);
 });
 
-test("verification retains decoded Basic auth and HTTP failure semantics", async () => {
+test("verification uses Bearer access tokens and retains HTTP failure semantics", async () => {
   const registry =
     "https://example.pkgs.visualstudio.com/project/_packaging/feed/npm/registry/";
-  const pat = {
-    name: "_password",
-    value: Buffer.from("fake-pat").toString("base64"),
-    position: { line: 0 },
-  };
+  const accessToken = "fake-entra-token";
   for (const status of [200, 401, 403, 404, 500]) {
     globalThis.fetch = async (url, options) => {
       assert.equal(
         String(url),
         "https://example.feeds.visualstudio.com/project/_apis/packaging/feeds/feed?api-version=7.1",
       );
-      assert.equal(
-        options.headers.Authorization,
-        `Basic ${Buffer.from("me:fake-pat").toString("base64")}`,
-      );
+      assert.equal(options.headers.Authorization, `Bearer ${accessToken}`);
+      assert.equal(options.headers["X-TFS-FedAuthRedirect"], "Suppress");
       return new Response(null, { status });
     };
     if (status === 200 || status === 401)
-      assert.equal(await verifyPat(registry, pat), status === 200);
+      assert.equal(
+        await verifyAccessToken(registry, accessToken),
+        status === 200,
+      );
     else
       await assert.rejects(
-        verifyPat(registry, pat),
+        verifyAccessToken(registry, accessToken),
         new RegExp(`HTTP ${status}`),
       );
   }
+  globalThis.fetch = async () => {
+    assert.fail("Unsupported registries must not receive network requests");
+  };
   for (const url of [
     "https://example.test/",
     "https://pkgs.dev.azure.com:12345/example/_packaging/feed/npm/registry/",
   ]) {
-    await assert.rejects(verifyPat(url, pat), /Not supported registry type/);
+    await assert.rejects(
+      verifyAccessToken(url, accessToken),
+      /Not supported registry type/,
+    );
+    await assert.rejects(
+      getRegistryAccessToken(url),
+      /Not supported registry type/,
+    );
   }
 });
 
@@ -396,14 +383,14 @@ test("CLI makes verbose output opt-in and passes -N without changing configurati
   const project = join(directory, "project");
   await mkdir(project);
   const original =
-    "registry=https://pkgs.dev.azure.com/example/_packaging/feed/npm/registry/\n";
+    "registry=https://pkgs.dev.azure.com/example/_packaging/feed/npm/registry/\n" +
+    "//pkgs.dev.azure.com/example/_packaging/feed/npm/registry/:_password=old-pat\n";
   await writeFile(join(project, ".npmrc"), original);
   await writeFile(join(directory, ".npmrc"), "");
   process.chdir(project);
   for (const flags of [[], ["--verbose"]]) {
     state.messages = [];
     process.exitCode = 0;
-    process.argv = [process.execPath, "registry-auth", "-N", ...flags];
     const tenant = nextTenant();
     globalThis.fetch = async (_url, options) => {
       assert.notEqual(options.method, "POST");
@@ -412,9 +399,7 @@ test("CLI makes verbose output opt-in and passes -N without changing configurati
         headers: { "X-VSS-ResourceTenant": tenant },
       });
     };
-    await import(
-      new URL(`../dist/main.js?noninteractive=${sequence}`, import.meta.url)
-    );
+    await runCli("-N", ...flags);
     assert.equal(process.exitCode, 1);
     assert.equal(state.prompts, 0);
     assert.equal(
@@ -436,6 +421,201 @@ test("CLI makes verbose output opt-in and passes -N without changing configurati
   }
 });
 
+test("CLI credential management", async (context) => {
+  const prefix = "//pkgs.dev.azure.com/example/_packaging/feed/npm/registry/";
+  const registry = `https:${prefix}`;
+  const feedUrl =
+    "https://feeds.dev.azure.com/example/_apis/packaging/feeds/feed?api-version=7.1";
+  const projectSettings = `registry=${registry}\n; keep project settings\n`;
+  const unrelated = "//other.example/:_authToken=unrelated-token";
+  const tokenEntry = `${prefix}:_authToken=fake-entra-token\n`;
+
+  async function prepareConfig(projectContent, userContent) {
+    const project = await mkdtemp(join(directory, "migration-"));
+    const projectFile = join(project, ".npmrc");
+    const userFile = join(directory, ".npmrc");
+    await writeFile(projectFile, projectContent);
+    await writeFile(userFile, userContent);
+    process.chdir(project);
+    return { projectFile, userFile };
+  }
+
+  function expectTokenRefresh(existingToken) {
+    const tenant = nextTenant();
+    state.accounts = [{ tenantId: tenant }];
+    const expectedRequests = [
+      {
+        url: registry,
+        authorization: undefined,
+        status: 401,
+        headers: { "X-VSS-ResourceTenant": tenant },
+      },
+      {
+        url: feedUrl,
+        authorization: "Bearer fake-entra-token",
+        status: 200,
+      },
+    ];
+    if (existingToken) {
+      expectedRequests.unshift({
+        url: feedUrl,
+        authorization: `Bearer ${existingToken}`,
+        status: 401,
+      });
+    }
+    let requests = 0;
+    globalThis.fetch = async (url, options) => {
+      const expected = expectedRequests[requests++];
+      assert.ok(expected, "Unexpected network request");
+      assert.equal(String(url), expected.url);
+      assert.equal(options.headers.Authorization, expected.authorization);
+      assert.notEqual(options.method, "POST");
+      return new Response(null, {
+        status: expected.status,
+        headers: expected.headers,
+      });
+    };
+    return () => {
+      assert.equal(requests, expectedRequests.length);
+      assert.equal(process.exitCode, 0);
+      assert.equal(state.prompts, 0);
+      assert.ok(
+        !state.messages.some((message) => message.includes("fake-entra-token")),
+      );
+    };
+  }
+
+  await context.test(
+    "adds an access token to an empty user config",
+    async () => {
+      const { projectFile, userFile } = await prepareConfig(
+        projectSettings,
+        "",
+      );
+      const verifyRefresh = expectTokenRefresh();
+      await runCli("-N");
+      verifyRefresh();
+      assert.equal(await readFile(projectFile, "utf8"), projectSettings);
+      assert.equal(await readFile(userFile, "utf8"), tokenEntry);
+    },
+  );
+
+  await context.test(
+    "removes legacy _password entries in user config and preserves CRLF",
+    async () => {
+      const userSettings =
+        `; keep user settings\r\n${unrelated}\r\n` +
+        `${prefix}:username=existing-user\r\n`;
+      const oldPasswords =
+        `${prefix}:_password=old-one\r\n` +
+        `${prefix.slice(0, -1)}:_password=old-two\r\n` +
+        `${prefix}:_password=old-three`;
+      const { projectFile, userFile } = await prepareConfig(
+        projectSettings,
+        userSettings + oldPasswords,
+      );
+      const verifyRefresh = expectTokenRefresh();
+      await runCli("-N");
+      verifyRefresh();
+      assert.equal(await readFile(projectFile, "utf8"), projectSettings);
+      assert.equal(
+        await readFile(userFile, "utf8"),
+        userSettings + tokenEntry.replace(/\n/g, "\r\n"),
+      );
+    },
+  );
+
+  await context.test(
+    "updates an expired project token in place without changing user config",
+    async () => {
+      const userSettings = "; untouched user settings\n";
+      const { projectFile, userFile } = await prepareConfig(
+        projectSettings + `${prefix}:_authToken=expired-token\n` + unrelated,
+        userSettings,
+      );
+      const verifyRefresh = expectTokenRefresh("expired-token");
+      await runCli("-N");
+      verifyRefresh();
+      assert.equal(
+        await readFile(projectFile, "utf8"),
+        projectSettings + tokenEntry + unrelated,
+      );
+      assert.equal(await readFile(userFile, "utf8"), userSettings);
+    },
+  );
+
+  await context.test(
+    "reuses a valid project or user token without prompting",
+    async () => {
+      for (const [projectEntry, userEntry, expected] of [
+        [
+          `${prefix}:_authToken=project-token\n`,
+          `${prefix}:_authToken=user-token\n`,
+          "project-token",
+        ],
+        ["", `${prefix}:_authToken=user-token\n`, "user-token"],
+      ]) {
+        const projectContent = projectSettings + projectEntry;
+        const { projectFile, userFile } = await prepareConfig(
+          projectContent,
+          userEntry,
+        );
+        process.exitCode = 0;
+        let requests = 0;
+        globalThis.fetch = async (url, options) => {
+          requests++;
+          assert.equal(String(url), feedUrl);
+          assert.equal(options.headers.Authorization, `Bearer ${expected}`);
+          return new Response(null, { status: 200 });
+        };
+        await runCli("-N");
+        assert.equal(process.exitCode, 0);
+        assert.equal(requests, 1);
+        assert.equal(await readFile(projectFile, "utf8"), projectContent);
+        assert.equal(await readFile(userFile, "utf8"), userEntry);
+      }
+      assert.equal(state.appConfigs.length, 0);
+      assert.equal(state.prompts, 0);
+    },
+  );
+});
+
+test("CLI leaves legacy credentials intact when a new access token is rejected", async () => {
+  const prefix = "//pkgs.dev.azure.com/example/_packaging/feed/npm/registry/";
+  const registry = `https:${prefix}`;
+  const project = await mkdtemp(join(directory, "rejected-"));
+  const projectFile = join(project, ".npmrc");
+  const userFile = join(directory, ".npmrc");
+  const projectContent = `registry=${registry}\n`;
+  const userOriginal = `${prefix}:_password=old-pat\n`;
+  await writeFile(projectFile, projectContent);
+  await writeFile(userFile, userOriginal);
+  process.chdir(project);
+  for (const status of [401, 403]) {
+    process.exitCode = 0;
+    const tenant = nextTenant();
+    state.accounts = [{ tenantId: tenant }];
+    let requests = 0;
+    globalThis.fetch = async (url, options) => {
+      requests++;
+      assert.notEqual(options.method, "POST");
+      if (String(url) === registry) {
+        return new Response(null, {
+          status: 401,
+          headers: { "X-VSS-ResourceTenant": tenant },
+        });
+      }
+      assert.equal(options.headers.Authorization, "Bearer fake-entra-token");
+      return new Response(null, { status });
+    };
+    await runCli("-N");
+    assert.equal(process.exitCode, 1);
+    assert.equal(requests, 2);
+    assert.equal(await readFile(projectFile, "utf8"), projectContent);
+    assert.equal(await readFile(userFile, "utf8"), userOriginal);
+  }
+});
+
 test("CLI prints version without configuration or authentication", async () => {
   const project = join(directory, "version");
   await mkdir(project);
@@ -446,10 +626,7 @@ test("CLI prints version without configuration or authentication", async () => {
   for (const flags of [["-v"], ["--version"], ["--version", "--verbose"]]) {
     state.messages = [];
     process.exitCode = 0;
-    process.argv = [process.execPath, "registry-auth", ...flags];
-    await import(
-      new URL(`../dist/main.js?version=${flags.join(",")}`, import.meta.url)
-    );
+    await runCli(...flags);
     assert.equal(process.exitCode, 0);
     assert.deepEqual(state.messages, [version]);
   }

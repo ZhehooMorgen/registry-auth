@@ -4,7 +4,11 @@ import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { createPat, verifyPat } from "./ado.ts";
+import {
+  getRegistryAccessToken,
+  parseAdoRegistry,
+  verifyAccessToken,
+} from "./ado.ts";
 import { logVerbose, setVerbose, type NpmConfig } from "./utility.ts";
 
 function parseConfig(config: string): NpmConfig[] {
@@ -29,31 +33,31 @@ function parseRegistryConfigs(configs: NpmConfig[]): NpmConfig[] {
   });
 }
 
-function getPatConfigs(configs: NpmConfig[]): NpmConfig[] {
+function getTokenConfigs(configs: NpmConfig[]): NpmConfig[] {
   return configs.filter((c) => {
     const nameSections = c.name.split(":");
-    if (nameSections.length === 2 && nameSections[1] === "_password")
+    if (nameSections.length === 2 && nameSections[1] === "_authToken")
       return true;
     return false;
   });
 }
 
-function getPatConfigName(registryUrl: string): string {
+function getTokenConfigName(registryUrl: string): string {
   const url = new URL(registryUrl);
   const pathname = url.pathname.endsWith("/")
     ? url.pathname
     : `${url.pathname}/`;
 
-  return `//${url.host}${pathname}:_password`;
+  return `//${url.host}${pathname}:_authToken`;
 }
 
-function findPatConfig(
+function findTokenConfig(
   configName: string,
   configs: NpmConfig[],
 ): NpmConfig | undefined {
   const configNameWithoutSlash = configName.replace(
-    /\/:_password$/,
-    ":_password",
+    /\/:_authToken$/,
+    ":_authToken",
   );
   return (
     configs.find((config) => config.name === configName) ??
@@ -61,47 +65,62 @@ function findPatConfig(
   );
 }
 
-async function updatePat(filename: string, patConfig: NpmConfig) {
+async function updateToken(filename: string, tokenConfig: NpmConfig) {
   const content = await readFile(filename, "utf8");
   const config = parseConfig(content).find(
-    (config) => config.name === patConfig.name,
+    (config) => config.name === tokenConfig.name,
   );
   if (!config) {
-    throw new Error(`Config not found: ${patConfig.name}`);
+    throw new Error(`Config not found: ${tokenConfig.name}`);
   }
 
   const lines = content.split(/(\r\n|\r|\n)/);
   const index = config.position.line * 2;
-  lines[index] = `${config.name}=${patConfig.value}`;
+  lines[index] = `${config.name}=${tokenConfig.value}`;
   await writeFile(filename, lines.join(""), "utf8");
 }
 
-async function addPat(filename: string, configName: string, pat: string) {
+async function addToken(filename: string, configName: string, token: string) {
   const content = await readFile(filename, "utf8");
-  const configs = parseConfig(content);
-  const configPrefix = configName.slice(0, configName.lastIndexOf(":"));
-  // npm pairs username and _password only when their prefixes match exactly, including the trailing slash.
-  const findField = (field: string) =>
-    configs.find(
-      (config) => config.name === `${configPrefix}:${field}` && config.value,
-    );
-
-  const lines: string[] = [];
-  const username = findField("username");
-  if (!username) {
-    lines.push(`${configPrefix}:username=registry-auth`);
-  }
-
-  const email = findField("email");
-  if (!email) {
-    lines.push(`${configPrefix}:email=registry-auth@example.com`);
-  }
-
-  lines.push(`${configName}=${pat}`);
-
   const newline = content.match(/\r\n|\r|\n/)?.[0] ?? "\n";
   const separator = content && !/[\r\n]$/.test(content) ? newline : "";
-  await appendFile(filename, separator + lines.join(newline) + newline, "utf8");
+  await appendFile(
+    filename,
+    separator + `${configName}=${token}` + newline,
+    "utf8",
+  );
+}
+
+async function removeLegacyPassword(filename: string, tokenConfigName: string) {
+  const passwordConfigName = tokenConfigName.replace(
+    /:_authToken$/,
+    ":_password",
+  );
+  const passwordConfigNameWithoutSlash = passwordConfigName.replace(
+    /\/:_password$/,
+    ":_password",
+  );
+  const legacyNames = new Set([
+    passwordConfigName,
+    passwordConfigNameWithoutSlash,
+  ]);
+
+  const content = await readFile(filename, "utf8");
+  const lines = content.split(/(\r\n|\r|\n)/);
+  let changed = false;
+
+  for (let index = 0; index < lines.length; index += 2) {
+    const names = Object.keys(iniParse(lines[index]));
+    if (names.some((name) => legacyNames.has(name))) {
+      lines[index] = "";
+      if (index + 1 < lines.length) lines[index + 1] = "";
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    await writeFile(filename, lines.join(""), "utf8");
+  }
 }
 
 async function main() {
@@ -144,67 +163,77 @@ async function main() {
 
   const registryConfigs = parseRegistryConfigs(npmrcConfigs);
 
-  const repoPatConfigs = getPatConfigs(npmrcConfigs);
-  const userPatConfigs = getPatConfigs(userNpmrcConfigs);
+  const repoTokenConfigs = getTokenConfigs(npmrcConfigs);
+  const userTokenConfigs = getTokenConfigs(userNpmrcConfigs);
 
   const registryUrls = new Set(
-    registryConfigs.map((config) => {
-      const url = new URL(config.value);
-      if (!url.pathname.endsWith("/")) url.pathname += "/";
-      return url.href;
-    }),
+    registryConfigs.map((config) => parseAdoRegistry(config.value).registryUrl),
   );
   for (const registryUrl of registryUrls) {
     logVerbose(`Processing registry: ${registryUrl}`);
-    const patConfigName = getPatConfigName(registryUrl);
+    const tokenConfigName = getTokenConfigName(registryUrl);
 
-    logVerbose(`trying to match PAT from repo .npmrc`);
-    const repoPatConfig = findPatConfig(patConfigName, repoPatConfigs);
-    if (repoPatConfig) {
-      logVerbose(`Found PAT in repo .npmrc, verifying...`);
-      if (await verifyPat(registryUrl, repoPatConfig)) {
-        logVerbose(`PAT is valid`);
+    logVerbose(`trying to match access token from repo .npmrc`);
+    const repoTokenConfig = findTokenConfig(tokenConfigName, repoTokenConfigs);
+    if (repoTokenConfig) {
+      logVerbose(`Found access token in repo .npmrc, verifying...`);
+      if (await verifyAccessToken(registryUrl, repoTokenConfig.value)) {
+        logVerbose(`Access token is valid`);
         continue;
       } else {
-        logVerbose(`PAT is invalid`);
-        // try to create a new PAT and put it in repo .npmrc
-        logVerbose(`Creating new PAT for repo .npmrc`);
-        const newPat = await createPat(registryUrl, authOptions);
-        logVerbose(`Created new PAT`);
-        console.log(`Update repo .npmrc with new PAT`);
-        const newRepoPatConfig: NpmConfig = { ...repoPatConfig, value: newPat };
-        await updatePat(npmrcFilename, newRepoPatConfig);
+        logVerbose(`Access token is invalid`);
+        logVerbose(`Acquiring new access token for repo .npmrc`);
+        const newToken = await getRegistryAccessToken(registryUrl, authOptions);
+        if (!(await verifyAccessToken(registryUrl, newToken))) {
+          throw new Error("Azure Artifacts rejected the access token");
+        }
+        logVerbose(`Acquired new access token`);
+        console.log(`Update repo .npmrc with new access token`);
+        const newRepoTokenConfig: NpmConfig = {
+          ...repoTokenConfig,
+          value: newToken,
+        };
+        await updateToken(npmrcFilename, newRepoTokenConfig);
+        await removeLegacyPassword(npmrcFilename, tokenConfigName);
         continue;
       }
     } else {
-      logVerbose(`No PAT found in repo .npmrc`);
-    }
-    logVerbose(`trying to match PAT from user .npmrc`);
-    const userPatConfig = findPatConfig(patConfigName, userPatConfigs);
-    if (userPatConfig) {
-      logVerbose(`Found PAT in user .npmrc, verifying...`);
-      if (await verifyPat(registryUrl, userPatConfig)) {
-        logVerbose(`PAT is valid`);
-        continue;
-      } else {
-        logVerbose(`PAT is invalid`);
-      }
-    } else {
-      logVerbose(`No PAT found in user .npmrc`);
+      logVerbose(`No access token found in repo .npmrc`);
     }
 
-    // try to create a new PAT and put it in user .npmrc
-    logVerbose(`Creating new PAT for user .npmrc`);
-    const newPat = await createPat(registryUrl, authOptions);
-    logVerbose(`Created new PAT`);
-    if (userPatConfig) {
-      console.log(`Update user .npmrc with new PAT`);
-      const newUserPatConfig: NpmConfig = { ...userPatConfig, value: newPat };
-      await updatePat(userNpmrcFilename, newUserPatConfig);
+    logVerbose(`trying to match access token from user .npmrc`);
+    const userTokenConfig = findTokenConfig(tokenConfigName, userTokenConfigs);
+    if (userTokenConfig) {
+      logVerbose(`Found access token in user .npmrc, verifying...`);
+      if (await verifyAccessToken(registryUrl, userTokenConfig.value)) {
+        logVerbose(`Access token is valid`);
+        continue;
+      } else {
+        logVerbose(`Access token is invalid`);
+      }
+    } else {
+      logVerbose(`No access token found in user .npmrc`);
+    }
+
+    logVerbose(`Acquiring new access token for user .npmrc`);
+    const newToken = await getRegistryAccessToken(registryUrl, authOptions);
+    if (!(await verifyAccessToken(registryUrl, newToken))) {
+      throw new Error("Azure Artifacts rejected the access token");
+    }
+    logVerbose(`Acquired new access token`);
+    if (userTokenConfig) {
+      console.log(`Update user .npmrc with new access token`);
+      const newUserTokenConfig: NpmConfig = {
+        ...userTokenConfig,
+        value: newToken,
+      };
+      await updateToken(userNpmrcFilename, newUserTokenConfig);
+      await removeLegacyPassword(userNpmrcFilename, tokenConfigName);
       continue;
     }
-    console.log(`Add new PAT to user .npmrc`);
-    await addPat(userNpmrcFilename, patConfigName, newPat);
+    console.log(`Add new access token to user .npmrc`);
+    await addToken(userNpmrcFilename, tokenConfigName, newToken);
+    await removeLegacyPassword(userNpmrcFilename, tokenConfigName);
   }
 }
 
