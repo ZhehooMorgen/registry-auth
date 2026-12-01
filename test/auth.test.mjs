@@ -435,7 +435,11 @@ test("CLI credential management", async (context) => {
     const projectFile = join(project, ".npmrc");
     const userFile = join(directory, ".npmrc");
     await writeFile(projectFile, projectContent);
-    await writeFile(userFile, userContent);
+    if (userContent === undefined) {
+      await rm(userFile, { force: true });
+    } else {
+      await writeFile(userFile, userContent);
+    }
     process.chdir(project);
     return { projectFile, userFile };
   }
@@ -484,6 +488,15 @@ test("CLI credential management", async (context) => {
       );
     };
   }
+
+  await context.test("creates user config when it does not exist", async () => {
+    const { projectFile, userFile } = await prepareConfig(projectSettings);
+    const verifyRefresh = expectTokenRefresh();
+    await runCli("-N");
+    verifyRefresh();
+    assert.equal(await readFile(projectFile, "utf8"), projectSettings);
+    assert.equal(await readFile(userFile, "utf8"), tokenEntry);
+  });
 
   await context.test(
     "adds an access token to an empty user config",

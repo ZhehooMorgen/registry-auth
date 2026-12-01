@@ -1,18 +1,18 @@
 # registry-auth
 
-Authenticate npm with Azure Artifacts. Requires Node.js 22 or later.
+Cross-platform CLI to authenticate `.npmrc` with Azure Artifacts using Microsoft Entra ID access tokens—no PATs, no Azure CLI, no `vsts-npm-auth`.
 
-## Install
+Requires **Node.js 22+**.
+
+## Quick Start
+
+Install globally:
 
 ```sh
 npm install -g registry-auth
 ```
 
-## Use
-
-Run from a project whose `.npmrc` contains an Azure Artifacts registry URL.
-Your user-level `.npmrc` must also exist (`~/.npmrc`, or `%USERPROFILE%\.npmrc`
-on Windows); create an empty file if needed.
+Run from a project whose `.npmrc` defines an Azure Artifacts registry URL (your user `.npmrc` is created automatically if it doesn't exist):
 
 ```sh
 cd /path/to/your/project
@@ -20,43 +20,37 @@ registry-auth
 npm install
 ```
 
-When prompted, enter **1** to sign in with your system browser, or **2** to use a
-device code from another device (useful over SSH).
+When sign-in is required, choose a login method:
 
-Authentication uses Microsoft Entra access tokens instead of creating PATs.
-Valid `_authToken` credentials are reused. Existing project `_authToken`
-entries are updated in place; otherwise credentials are saved to your user
-configuration. Access remains subject to your account's Azure DevOps and feed
-permissions.
+- **1** — System browser
+- **2** — Device code (useful over SSH or on headless machines)
 
-Access tokens are short-lived, and their lifetime is controlled by Microsoft
-Entra ID. npm cannot refresh them itself. Run `registry-auth` before installing
-or publishing packages, and again if npm reports an expired token (HTTP 401).
-When a cached session is available, the tool attempts silent sign-in before
-prompting.
+## Options
 
-When a new access token is saved, matching legacy `_password` entries for the
-same registry in that file are removed after the token is obtained and verified.
-This does not revoke existing PATs in Azure DevOps. Tokens in npm configuration
-are not encrypted; keep credential files private and out of version control.
+| Flag                      | Description                                                         |
+| ------------------------- | ------------------------------------------------------------------- |
+| `-N`, `--non-interactive` | Fail instead of prompting when silent sign-in cannot obtain a token |
+| `--verbose`               | Print verbose progress logs                                         |
+| `-v`, `--version`         | Print the installed version                                         |
+| `-h`, `--help`            | Show CLI help                                                       |
 
-Verbose output is disabled by default. Use `registry-auth --verbose` to enable it.
-Use `registry-auth --version` (or `-v`) to print the installed version.
-
-## Non-interactive Use
-
-For scripts that must not prompt:
+Example for scripts or automation:
 
 ```sh
 registry-auth --non-interactive
 ```
 
-The short form is `registry-auth -N`. The command exits with an error if sign-in
-is required. Run `registry-auth --help` to see available options.
+## Good to Know
+
+- **Entra access tokens instead of PATs.** Tokens are stored as `_authToken` and remain subject to your Azure DevOps and feed permissions.
+- **Short-lived credentials.** Access token lifetime is managed by Microsoft Entra ID, and npm cannot refresh tokens automatically. Re-run `registry-auth` whenever you see `HTTP 401`; if a cached session is available, it refreshes silently without prompting.
+- **Reuse and file selection.** Valid `_authToken` entries are reused as-is. Expired project-level `_authToken` entries are updated in place; otherwise, tokens are written to your user `.npmrc`.
+- **Legacy PAT cleanup.** After a new access token is acquired and verified, matching `_password` entries for that registry in the updated file are removed. Existing PATs in Azure DevOps are not revoked.
+- **Keep credentials private.** Tokens in `.npmrc` are stored as plain text; never commit credential files to version control.
 
 ## Development
 
-Requires Node.js 24 or later to run tests.
+Running tests requires **Node.js 24+**.
 
 ```sh
 npm install

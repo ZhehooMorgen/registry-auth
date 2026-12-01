@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { parse as iniParse } from "ini";
+import { existsSync } from "node:fs";
 import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -155,11 +156,13 @@ async function main() {
 
   const npmrcFilename = ".npmrc";
   const userNpmrcFilename = join(homedir(), ".npmrc");
+  let userNpmrcExists = existsSync(userNpmrcFilename);
 
   const npmrcConfigs = parseConfig(await readFile(npmrcFilename, "utf-8"));
 
-  const userNpmrcContent = await readFile(userNpmrcFilename, "utf-8");
-  const userNpmrcConfigs = parseConfig(userNpmrcContent);
+  const userNpmrcConfigs = userNpmrcExists
+    ? parseConfig(await readFile(userNpmrcFilename, "utf-8"))
+    : [];
 
   const registryConfigs = parseRegistryConfigs(npmrcConfigs);
 
@@ -230,6 +233,11 @@ async function main() {
       await updateToken(userNpmrcFilename, newUserTokenConfig);
       await removeLegacyPassword(userNpmrcFilename, tokenConfigName);
       continue;
+    }
+    if (!userNpmrcExists) {
+      logVerbose(`Creating user .npmrc`);
+      await writeFile(userNpmrcFilename, "", { encoding: "utf8", mode: 0o600 });
+      userNpmrcExists = true;
     }
     console.log(`Add new access token to user .npmrc`);
     await addToken(userNpmrcFilename, tokenConfigName, newToken);
